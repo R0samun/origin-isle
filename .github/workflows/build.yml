@@ -16,11 +16,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Accept licenses
-        run: yes | sdkmanager --licenses || true
-
       - name: Patch applicationId
         run: sed -i 's/com\.autonavi\.minimap/com.baidu.BaiduMap/g' app/build.gradle.kts
 
