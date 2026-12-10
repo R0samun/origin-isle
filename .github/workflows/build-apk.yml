@@ -1,5 +1,11 @@
 name: Island bridge APK
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      spoof_id:
+        description: whitelisted package id to impersonate
+        default: com.baidu.BaiduMap
+        required: false
 permissions:
   contents: read
 jobs:
@@ -47,7 +53,7 @@ jobs:
           [ -f ~/signing/release.jks ] || keytool -genkeypair -keystore ~/signing/release.jks -alias island -keyalg RSA -keysize 2048 -validity 10000 -storepass islandpass -keypass islandpass -dname "CN=Island,O=Personal,C=CN"
           printf 'storeFile=%s/signing/release.jks\nstorePassword=islandpass\nkeyAlias=island\nkeyPassword=islandpass\n' "$HOME" > src/keystore.properties
       - name: Build
-        run: cd src && ./gradlew --no-daemon assembleRelease
+        run: cd src && ./gradlew --no-daemon -PspoofId="${{ inputs.spoof_id }}" assembleRelease
       - run: cp src/app/build/outputs/apk/release/app-release.apk island-bridge.apk
       - uses: actions/upload-artifact@v4
         with:
