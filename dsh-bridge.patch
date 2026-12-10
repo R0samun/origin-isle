@@ -1,0 +1,633 @@
+diff --git a/README-dsh.md b/README-dsh.md
+new file mode 100644
+index 0000000..9b5a4ff
+--- /dev/null
++++ b/README-dsh.md
+@@ -0,0 +1,55 @@
++# 岛桥（Origin Isle 个人分支）
++
++这个分支只做一件事：把 **DSH Go** 的通知投到 vivo 原子岛。基于上游 Origin Isle 3.1.0。
++
++## 改了什么
++
++| # | 改动 | 位置 |
++|---|---|---|
++| 1 | applicationId 从写死改成 `-PspoofId=` 参数，默认 `com.tencent.map` | `app/build.gradle.kts` |
++| 2 | versionCode 128 / versionName `3.1.0-dsh1`，不再和上游撞号 | 同上 |
++| 3 | **默认只投 DSH Go**（`cast_enabled_apps` 未设置时默认为 `io.github.ccch1mneyyy.dsh_app`） | `NotificationCastListener.isAppEnabled` |
++| 4 | Apps 页从"关掉不要的"改成"打开想要的"，读写 `cast_enabled_apps` | `ui/AppsScreen.kt` |
++| 5 | 删除无障碍保活服务（冒充包名下开无障碍容易误授权） | manifest、`ui/StatusHelpers.kt`、`ui/OnboardingScreen.kt` |
++| 6 | 移除"Keep-alive"权限行，换成"DSH Go 打开时不投递"（需使用情况访问） | `ui/PermissionsSheet.kt`、`ForegroundCheck.kt` |
++| 7 | 新增 `RedirectActivity`：接住地图跳转，提示后转发高德 | `RedirectActivity.kt` |
++| 8 | 桌面名改成「岛桥」 | `res/values/strings.xml` |
++
++## 为什么是 com.tencent.map
++
++OriginOS 只对白名单包名开放 `setSuperXInfosSceneList`。白名单里地图类的卡片自由度最高，所以占一个地图包；选腾讯是因为你手机上没装，而且它不像高德/百度那样被其他 App 用 `setPackage` 定向调起得频繁。
++
++换白名单包时不用改代码：
++
++```sh
++./gradlew assembleRelease -PspoofId=com.某个白名单包名
++```
++
++装之前确认那个 App 没装（同 applicationId 会冲突）。换包名 = 换应用，旧的要卸载。
++
++## 打包
++
++1. 仓库根目录放 `keystore.properties`（参考 `keystore.properties.template`），或用 Android Studio 的签名配置。
++2. `./gradlew assembleRelease`
++3. 产物在 `app/build/outputs/apk/release/`。
++
++debug 构建可以自测，但别日常用：`debuggable=true`、包体大一倍、还带 Compose PreviewActivity。
++
++## 装完要做的事
++
++- 卸载旧版本（applicationId 和签名都变了，覆盖装不上）。
++- 重新授权：通知使用权（必须）、电池无限制、自启动 + 关联启动。
++- 可选：设置 › 特殊权限 › 使用情况访问 › 岛桥。给了之后 DSH Go 在前台时不会再投一遍岛。
++
++## 行为说明
++
++- 只有 DSH Go 的通知会上岛；别的 App 要投，去 Apps 页打开。
++- 岛上的内容就是 DSH 通知的标题/正文，**没有**悬浮条里的实时步骤（那些在 DSH 自己那边）。
++- 去掉无障碍保活后，被系统杀掉再恢复会慢一点：靠前台服务和自启动，不再有服务被重新拉起这条路径。
++- 地图跳转被占：别的 App 点"用腾讯地图导航"会到 `RedirectActivity`，提示后转给高德。
++
++## 不要做的事
++
++- 不要分发、不要上架、不要装到别人的手机上：这是冒用他人包名的个人自用构建。
++- 不要把 `INTERNET` 权限当"反正不用"——上游的更新检查和球赛功能还挂着它，删之前先确认不用。
++- `QUERY_ALL_PACKAGES` 留着是因为 Apps 页要枚举全部应用；如果确定不再用 Apps 页，可以换成只声明 DSH 和导航包的 `<queries>`（manifest 里已经有这两条）。
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 3cda765..f4aa733 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -14,6 +14,14 @@ val keystoreProps = Properties().apply {
+     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+ }
+ 
++// The applicationId is load-bearing: OriginOS only honours setSuperXInfosSceneList for a short
++// whitelist of packages, so it is a spoofed, whitelisted id rather than this project's own.
++// Keep it in one place and pick it per build instead of editing this file every upstream upgrade:
++//   ./gradlew assembleRelease -PspoofId=com.tencent.map
++// Default is Tencent Maps (com.tencent.map): a maps scene, like the navigation card we cast,
++// and not an app installed on this device. See README-dsh.md for why not AMap/Baidu.
++val spoofId = (findProperty("spoofId") as String?)?.takeIf { it.isNotBlank() } ?: "com.tencent.map"
++
+ android {
+     // R class / generated sources live under this package. (Distinct from applicationId below —
+     // this was renamed away from the decompiled APK's artifact package name.)
+@@ -25,14 +33,15 @@ android {
+ 
+     defaultConfig {
+         // IMPORTANT: this applicationId is load-bearing. vivo OriginOS only honours
+-        // setSuperXInfosSceneList for whitelisted packages; the original author spoofed
+-        // AMap (com.autonavi.minimap) to get onto that whitelist. Change it and the island
+-        // access will likely stop working on your X200 Pro.
+-        applicationId = "com.autonavi.minimap"
++        // setSuperXInfosSceneList for whitelisted packages, so we spoof a whitelisted one.
++        // Change it and the island access will likely stop working. Override per build with
++        // -PspoofId=com.example.whitelisted (see the comment above).
++        applicationId = spoofId
+         minSdk = 34
+         targetSdk = 36
+-        versionCode = 28
+-        versionName = "3.1.0"
++        // +100 so this fork never looks like an upstream version to the updater or to you.
++        versionCode = 128
++        versionName = "3.1.0-dsh1"
+     }
+ 
+     signingConfigs {
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 7b73bbf..b6483a2 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
+ 
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+@@ -11,6 +12,18 @@
+     <uses-permission android:name="android.permission.INTERNET" />
+     <!-- Earbuds card only, asked for by its switch: connection broadcasts and the device name. -->
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
++    <!-- Opt-in only: lets the caster tell whether DSH Go is the app on screen, so it does not put
++         a second status display next to DSH's own floating bar. Without the grant, nothing changes. -->
++    <uses-permission
++        android:name="android.permission.PACKAGE_USAGE_STATS"
++        tools:ignore="ProtectedPermissions" />
++
++    <!-- Only these packages ever need resolving: the one we cast, and the navigation app the
++         redirect stub hands off to. -->
++    <queries>
++        <package android:name="io.github.ccch1mneyyy.dsh_app" />
++        <package android:name="com.autonavi.minimap" />
++    </queries>
+ 
+     <application
+         android:name=".OriginIsleApp"
+@@ -30,8 +43,8 @@
+             </intent-filter>
+         </activity>
+ 
+-        <!-- "Show on island" in the share sheet: a match shared from Flashscore goes straight on
+-             the island. Flashscore shares its match line and link with a picture (image/*). -->
++        <!-- Appears in the share sheet: a match shared from Flashscore goes straight on the
++             island. Flashscore shares its match line and link with a picture (image/*). -->
+         <activity
+             android:name=".share.ShareToIslandActivity"
+             android:exported="true"
+@@ -48,6 +61,34 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- The applicationId is a whitelisted app's, so other apps' "open in <that app>" intents
++             resolve here. Without a handler they fail silently or throw; this stub says why.
++             It reads nothing but the map URL, and only forwards to AMap when it is installed. -->
++        <activity
++            android:name=".RedirectActivity"
++            android:exported="true"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:taskAffinity=""
++            android:theme="@android:style/Theme.Translucent.NoTitleBar">
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:scheme="geo" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:scheme="qqmap" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <category android:name="android.intent.category.BROWSABLE" />
++                <data android:scheme="https" android:host="map.qq.com" />
++            </intent-filter>
++        </activity>
++
+         <!-- Posts / updates / ends OriginIsland SuperX cards. Special-use FGS so it can
+              keep re-posting a live card (e.g. a ticking football score). -->
+         <!-- stopWithTask=false + START_STICKY get casting back after a swipe-away: OriginOS kills
+@@ -75,18 +116,11 @@
+         </service>
+ 
+         <!-- Keep-alive ONLY -->
+-        <service
+-            android:name=".service.KeepAliveAccessibilityService"
+-            android:exported="true"
+-            android:label="Origin Isle keep-alive"
+-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+-            <intent-filter>
+-                <action android:name="android.accessibilityservice.AccessibilityService" />
+-            </intent-filter>
+-            <meta-data
+-                android:name="android.accessibilityservice"
+-                android:resource="@xml/keepalive_accessibility_config" />
+-        </service>
++        <!-- Removed in this fork: an accessibility service is a screen-reading capability, and
++             having it declared under a spoofed package id (it shows up as the real app's name in
++             Settings) invites a mis-tap that hands a third-party identity full screen access.
++             The foreground service plus autostart already keeps casting alive; keep-alive only
++             made recovery after a kill faster. -->
+ 
+         <!-- Routes media-button taps from a cast media card back to the source app. -->
+         <receiver
+diff --git a/app/src/main/java/com/originisle/android/ForegroundCheck.kt b/app/src/main/java/com/originisle/android/ForegroundCheck.kt
+new file mode 100644
+index 0000000..0bb2af3
+--- /dev/null
++++ b/app/src/main/java/com/originisle/android/ForegroundCheck.kt
+@@ -0,0 +1,58 @@
++package com.originisle.android
++
++import android.app.AppOpsManager
++import android.app.usage.UsageEvents
++import android.app.usage.UsageStatsManager
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Process
++import android.provider.Settings
++
++/**
++ * "Is DSH Go the app the user is looking at right now?"
++ *
++ * Needed because DSH Go draws its own floating bar while it operates the phone: casting its
++ * notifications at the same time puts two status displays on screen. There is no permission-free
++ * way to answer this (getRunningAppProcesses only returns our own process since API 21), so it is
++ * opt-in: without usage access these helpers answer "no" and casting behaves exactly as before.
++ */
++private const val FOREGROUND_WINDOW_MS = 10_000L
++
++fun hasUsageAccess(context: Context): Boolean {
++    val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
++    return appOps.unsafeCheckOpNoThrow(
++        AppOpsManager.OPSTR_GET_USAGE_STATS,
++        Process.myUid(),
++        context.packageName,
++    ) == AppOpsManager.MODE_ALLOWED
++}
++
++fun isPackageForeground(context: Context, pkg: String): Boolean {
++    if (!hasUsageAccess(context)) return false
++    val usm = context.getSystemService(UsageStatsManager::class.java) ?: return false
++    val now = System.currentTimeMillis()
++    val events = usm.queryEvents(now - FOREGROUND_WINDOW_MS, now) ?: return false
++    val event = UsageEvents.Event()
++    var last: String? = null
++    while (events.hasNextEvent()) {
++        events.getNextEvent(event)
++        if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) last = event.packageName
++    }
++    return last == pkg
++}
++
++fun openUsageAccessSettings(context: Context) {
++    runCatching {
++        context.startActivity(
++            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${context.packageName}"))
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
++        )
++    }.onFailure {
++        runCatching {
++            context.startActivity(
++                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
++            )
++        }
++    }
++}
+diff --git a/app/src/main/java/com/originisle/android/RedirectActivity.kt b/app/src/main/java/com/originisle/android/RedirectActivity.kt
+new file mode 100644
+index 0000000..0423201
+--- /dev/null
++++ b/app/src/main/java/com/originisle/android/RedirectActivity.kt
+@@ -0,0 +1,55 @@
++package com.originisle.android
++
++import android.app.Activity
++import android.content.Intent
++import android.net.Uri
++import android.os.Bundle
++import android.widget.Toast
++
++/**
++ * The applicationId is a whitelisted app's (see build.gradle.kts), so anything that asks the system
++ * to "open that app" — a map link in a chat, a navigation button, an `intent://…;package=…` in a
++ * web page — lands here instead. Failing silently in that case looks like a broken feature
++ * somewhere else entirely, so this stub says what happened and forwards to the real navigation app
++ * the user does have.
++ *
++ * Deliberately: exported (it has to be, for implicit intents), noHistory, excludes itself from
++ * recents, reads nothing from the URI except to check that it is a map link, and sends nothing
++ * anywhere. If AMap is absent it just tells the user and finishes.
++ */
++class RedirectActivity : Activity() {
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        val from = intent?.data
++
++        Toast.makeText(
++            this,
++            "这是自用的「岛桥」，不是腾讯地图",
++            Toast.LENGTH_LONG,
++        ).show()
++
++        if (from != null) {
++            val amap = Intent(Intent.ACTION_VIEW, forwardUri(from))
++                .setPackage(AMAP_PKG)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            val canOpen = runCatching {
++                packageManager.resolveActivity(amap, 0)?.activityInfo?.packageName == AMAP_PKG
++            }.getOrDefault(false)
++            if (canOpen) {
++                runCatching { startActivity(amap) }
++                    .onFailure { Toast.makeText(this, "没有可用的地图应用", Toast.LENGTH_SHORT).show() }
++            } else {
++                Toast.makeText(this, "未安装高德地图，无法转发", Toast.LENGTH_SHORT).show()
++            }
++        }
++        finish()
++    }
++
++    /** AMap understands geo:0,0?q=… as well as its own scheme; pass URIs through unchanged. */
++    private fun forwardUri(data: Uri): Uri = data
++
++    private companion object {
++        const val AMAP_PKG = "com.autonavi.minimap"
++    }
++}
+diff --git a/app/src/main/java/com/originisle/android/service/KeepAliveAccessibilityService.kt b/app/src/main/java/com/originisle/android/service/KeepAliveAccessibilityService.kt
+deleted file mode 100644
+index 4c5830f..0000000
+--- a/app/src/main/java/com/originisle/android/service/KeepAliveAccessibilityService.kt
++++ /dev/null
+@@ -1,32 +0,0 @@
+-package com.originisle.android.service
+-
+-import android.accessibilityservice.AccessibilityService
+-import android.view.accessibility.AccessibilityEvent
+-import com.originisle.android.island.OriginIslandBuilder
+-
+-/**
+- * KEEP-ALIVE ONLY — this service reads nothing.
+- *
+- * It exists purely to anchor the app process. An *enabled* AccessibilityService keeps the process
+- * alive on OriginOS without a foreground-service notification, so there is no status-bar icon
+- * (which vivo force-shows for any foreground service). With the process kept alive, the
+- * [NotificationCastListener] keeps receiving notifications in the background.
+- *
+- * It captures no data: [onAccessibilityEvent] is intentionally empty and the config sets
+- * `canRetrieveWindowContent="false"`, so it can never inspect window content, text, or events.
+- */
+-class KeepAliveAccessibilityService : AccessibilityService() {
+-
+-    override fun onServiceConnected() {
+-        super.onServiceConnected()
+-        // Fires when the system (re)starts our process — exactly when the listener needs recovering
+-        // after a swipe-away kill, where a plain requestRebind is a no-op (see [forceRebind]).
+-        runCatching { NotificationCastListener.forceRebind(this) }
+-        runCatching { OriginIslandBuilder.grantScenes(this) }
+-    }
+-
+-    // Intentionally empty — this service inspects nothing.
+-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+-
+-    override fun onInterrupt() = Unit
+-}
+diff --git a/app/src/main/java/com/originisle/android/service/NotificationCastListener.kt b/app/src/main/java/com/originisle/android/service/NotificationCastListener.kt
+index 999094e..954d4ba 100644
+--- a/app/src/main/java/com/originisle/android/service/NotificationCastListener.kt
++++ b/app/src/main/java/com/originisle/android/service/NotificationCastListener.kt
+@@ -21,6 +21,7 @@ import android.service.notification.StatusBarNotification
+ import android.util.Log
+ import androidx.core.app.NotificationCompat
+ import androidx.core.app.NotificationManagerCompat
++import com.originisle.android.isPackageForeground
+ import com.originisle.android.cards.CatCard
+ import com.originisle.android.cards.ChargingCard
+ import com.originisle.android.cards.EarbudsCard
+@@ -143,6 +144,10 @@ class NotificationCastListener : NotificationListenerService() {
+         }
+ 
+         private const val PREFS = "experimental_prefs"
++        /** The only app this fork casts: DSH Go's own notifications. */
++        private const val DSH_PKG = "io.github.ccch1mneyyy.dsh_app"
++        /** Default for "cast_enabled_apps" when the user has never picked apps. */
++        private val DEFAULT_CAST_APPS = setOf(DSH_PKG)
+         private const val TAG = "NotificationCast"
+ 
+         /** Minimum gap between component toggles in [forceRebind]. */
+@@ -363,8 +368,10 @@ class NotificationCastListener : NotificationListenerService() {
+     private fun isAppEnabled(prefs: SharedPreferences, pkg: String): Boolean {
+         val ignored = prefs.getStringSet("cast_ignored_apps", emptySet()).orEmpty()
+         if (pkg in ignored) return false
+-        val enabledApps = prefs.getStringSet("cast_enabled_apps", null)
+-        return enabledApps == null || pkg in enabledApps
++        // Was "null == every app". This fork is a DSH Go bridge, so an unset list means DSH Go
++        // only; the Apps tab still overrides it once the user picks apps explicitly.
++        val enabledApps = prefs.getStringSet("cast_enabled_apps", null) ?: DEFAULT_CAST_APPS
++        return pkg in enabledApps
+     }
+ 
+     /** Record a decision for the in-app Log screen (deduped: only when the outcome changes). */
+@@ -396,7 +403,7 @@ class NotificationCastListener : NotificationListenerService() {
+     private fun reload() {
+         val prefs = getSharedPreferences(PREFS, 0)
+         val enabled = prefs.getBoolean("cast_notifications", false)
+-        val apps = prefs.getStringSet("cast_enabled_apps", null)
++        val apps = prefs.getStringSet("cast_enabled_apps", null) ?: DEFAULT_CAST_APPS
+         val now = System.currentTimeMillis()
+         // Oldest first: the island puts the last card posted on top, and that should be the newest.
+         activeNotifications?.sortedBy { it.postTime }?.forEach { sbn ->
+@@ -438,6 +445,13 @@ class NotificationCastListener : NotificationListenerService() {
+             log(sbn, "skipped — app turned off in Apps tab", false); return
+         }
+ 
++        // DSH Go draws its own floating bar while it works; casting its notification at the same
++        // time puts two status displays on screen. Only effective when usage access was granted —
++        // without it isPackageForeground answers false and nothing changes.
++        if (sbn.packageName == DSH_PKG && isPackageForeground(this, DSH_PKG)) {
++            log(sbn, "skipped — DSH Go is open", false); return
++        }
++
+         val castNotifs = prefs.getBoolean("cast_notifications", false)
+         val castMedia = prefs.getBoolean("cast_media_sessions", false)
+         if (!castNotifs && !castMedia) { log(sbn, "skipped — casting is off", false); return }
+diff --git a/app/src/main/java/com/originisle/android/ui/AppsScreen.kt b/app/src/main/java/com/originisle/android/ui/AppsScreen.kt
+index ed68ece..fef41d1 100644
+--- a/app/src/main/java/com/originisle/android/ui/AppsScreen.kt
++++ b/app/src/main/java/com/originisle/android/ui/AppsScreen.kt
+@@ -58,8 +58,15 @@ fun AppsScreen(context: Context, prefs: SharedPreferences, onBack: () -> Unit) {
+     var query by remember { mutableStateOf("") }
+     // 0 = all, 1 = on only, 2 = off only.
+     var filter by remember { mutableIntStateOf(0) }
+-    val ignored = remember {
+-        mutableStateListOf<String>().apply { addAll(prefs.getStringSet("cast_ignored_apps", emptySet()).orEmpty()) }
++    // Allow list, not deny list: this fork casts DSH Go only unless you explicitly turn an app on
++    // here, so the switch shown for each app is "is it in cast_enabled_apps".
++    val allowed = remember {
++        mutableStateListOf<String>().apply {
++            addAll(
++                prefs.getStringSet("cast_enabled_apps", null)
++                    ?: setOf(DSH_CAST_PKG),
++            )
++        }
+     }
+     var showSystem by remember { mutableStateOf(prefs.getBoolean("apps_show_system", false)) }
+     // Icons are decoded per visible row (hundreds with system apps on), kept here while scrolling.
+@@ -67,22 +74,22 @@ fun AppsScreen(context: Context, prefs: SharedPreferences, onBack: () -> Unit) {
+ 
+     LaunchedEffect(showSystem) {
+         loading = true
+-        apps = withContext(Dispatchers.IO) { loadApps(context, showSystem, ignored.toSet()) }
++        apps = withContext(Dispatchers.IO) { loadApps(context, showSystem, allowed.toSet()) }
+         loading = false
+     }
+ 
+     val filtered = apps.filter { app ->
+         (query.isBlank() || app.label.contains(query, ignoreCase = true)) &&
+             when (filter) {
+-                1 -> app.pkg !in ignored
+-                2 -> app.pkg in ignored
++                1 -> app.pkg in allowed
++                2 -> app.pkg !in allowed
+                 else -> true
+             }
+     }
+     val groups = filtered.groupBy { it.label.firstOrNull()?.takeIf(Char::isLetter)?.uppercaseChar() ?: '#' }
+     // Acts on whatever's currently shown — with no search or filter that's every app, but it also
+     // doubles as "enable/disable all matching X" once you've typed a query.
+-    val anyOff = filtered.any { it.pkg in ignored }
++    val anyOff = filtered.any { it.pkg !in allowed }
+ 
+     LazyColumn(Modifier.fillMaxSize(), contentPadding = ScreenPadding) {
+         item {
+@@ -92,9 +99,9 @@ fun AppsScreen(context: Context, prefs: SharedPreferences, onBack: () -> Unit) {
+                         PillButton(
+                             if (anyOff) "All on" else "All off",
+                             onClick = {
+-                                if (anyOff) ignored.removeAll(filtered.map { it.pkg }.toSet())
+-                                else filtered.forEach { if (it.pkg !in ignored) ignored.add(it.pkg) }
+-                                prefs.edit().putStringSet("cast_ignored_apps", ignored.toSet()).apply()
++                                if (anyOff) filtered.forEach { if (it.pkg !in allowed) allowed.add(it.pkg) }
++                                else allowed.removeAll(filtered.map { it.pkg }.toSet())
++                                prefs.edit().putStringSet("cast_enabled_apps", allowed.toSet()).apply()
+                             },
+                             content = IsleColors.AccentText,
+                             height = 44.dp,
+@@ -115,8 +122,9 @@ fun AppsScreen(context: Context, prefs: SharedPreferences, onBack: () -> Unit) {
+                     }
+                 }
+                 Text(
+-                    "Turn OFF the apps you don't want cast. Plain chat texts are already filtered out, " +
+-                        "so a messenger's calls still show even while its messages don't.",
++                    "Turn ON the apps you want cast — only DSH Go is on by default. Plain chat texts " +
++                        "are already filtered out, so a messenger's calls still show even while its " +
++                        "messages don't.",
+                     modifier = Modifier.padding(horizontal = 4.dp),
+                     fontSize = 13.sp,
+                     lineHeight = 18.sp,
+@@ -142,15 +150,15 @@ fun AppsScreen(context: Context, prefs: SharedPreferences, onBack: () -> Unit) {
+                 SectionLabel(letter.toString(), Modifier.padding(top = 12.dp, bottom = 8.dp))
+             }
+             itemsIndexed(items, key = { _, app -> app.pkg }) { i, app ->
+-                val on = app.pkg !in ignored
++                val on = app.pkg in allowed
+                 Column(Modifier.clip(groupItemShape(i, items.size)).background(IsleColors.Surface)) {
+                     if (i > 0) GroupDivider(inset = 66.dp)
+                     Row(
+                         Modifier
+                             .fillMaxWidth()
+-                            .toggleable(value = on, role = Role.Switch) { allowed ->
+-                                if (allowed) ignored.remove(app.pkg) else if (app.pkg !in ignored) ignored.add(app.pkg)
+-                                prefs.edit().putStringSet("cast_ignored_apps", ignored.toSet()).apply()
++                            .toggleable(value = on, role = Role.Switch) { wantOn ->
++                                if (wantOn) { if (app.pkg !in allowed) allowed.add(app.pkg) } else allowed.remove(app.pkg)
++                                prefs.edit().putStringSet("cast_enabled_apps", allowed.toSet()).apply()
+                             }
+                             .heightIn(min = 60.dp)
+                             .padding(start = 16.dp, end = 14.dp),
+@@ -248,3 +256,6 @@ private fun loadApps(context: Context, includeSystem: Boolean, alsoInclude: Set<
+         }
+         .sortedBy { it.label.lowercase() }
+ }
++
++/** Must match NotificationCastListener.DSH_PKG; kept local so the Apps tab needs no service import. */
++private const val DSH_CAST_PKG = "io.github.ccch1mneyyy.dsh_app"
+diff --git a/app/src/main/java/com/originisle/android/ui/OnboardingScreen.kt b/app/src/main/java/com/originisle/android/ui/OnboardingScreen.kt
+index 7a120c3..6808f14 100644
+--- a/app/src/main/java/com/originisle/android/ui/OnboardingScreen.kt
++++ b/app/src/main/java/com/originisle/android/ui/OnboardingScreen.kt
+@@ -60,7 +60,6 @@ fun OnboardingScreen(context: Context, prefs: SharedPreferences, onDone: () -> U
+             android.content.pm.PackageManager.PERMISSION_GRANTED
+     }
+     val batteryOk = remember(tick.intValue) { isBatteryUnrestricted(context) }
+-    val accessOk = remember(tick.intValue) { isAccessibilityEnabled(context) }
+     var autoStartAck by remember {
+         mutableStateOf(prefs.getBoolean("onboarding_autostart_ack", false))
+     }
+@@ -110,16 +109,6 @@ fun OnboardingScreen(context: Context, prefs: SharedPreferences, onDone: () -> U
+                     if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                 }
+                 GroupDivider()
+-                OnboardingRow(
+-                    icon = IsleIcons.Heart,
+-                    tile = IsleColors.TileTeal,
+-                    title = "Keep-alive",
+-                    description = "Reconnects casting when OriginOS restarts the app, instead of " +
+-                        "waiting for you to open it.",
+-                    granted = accessOk,
+-                    mandatory = false,
+-                ) { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+-                GroupDivider()
+                 OnboardingRow(
+                     icon = IsleIcons.Battery,
+                     tile = IsleColors.TileGreen,
+diff --git a/app/src/main/java/com/originisle/android/ui/PermissionsSheet.kt b/app/src/main/java/com/originisle/android/ui/PermissionsSheet.kt
+index 54249af..1b68ee9 100644
+--- a/app/src/main/java/com/originisle/android/ui/PermissionsSheet.kt
++++ b/app/src/main/java/com/originisle/android/ui/PermissionsSheet.kt
+@@ -44,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ import androidx.core.content.ContextCompat
++import com.originisle.android.hasUsageAccess
++import com.originisle.android.openUsageAccessSettings
+ 
+ /**
+  * Everything the old Setup card held — the permission shortcuts, their live status and "Redo
+@@ -69,7 +71,7 @@ fun PermissionsSheet(
+             android.content.pm.PackageManager.PERMISSION_GRANTED
+     }
+     val batteryOk = remember(tick.intValue) { isBatteryUnrestricted(context) }
+-    val keepAliveOk = remember(tick.intValue) { isAccessibilityEnabled(context) }
++    val usageOk = remember(tick.intValue) { hasUsageAccess(context) }
+     // Neither vivo toggle is readable, so all we can track is whether the user has been sent to that
+     // screen — the same ack flag the onboarding row writes.
+     var autoStartAck by remember { mutableStateOf(prefs.getBoolean("onboarding_autostart_ack", false)) }
+@@ -121,11 +123,11 @@ fun PermissionsSheet(
+                 ) { requestIgnoreBattery(context) }
+                 GroupDivider()
+                 PermissionRow(
+-                    IsleIcons.Heart, IsleColors.TileTeal, "Keep-alive",
+-                    ok = keepAliveOk,
+-                    status = if (keepAliveOk) "On — reconnects casting after a kill" else "Off — slower to recover after a kill",
+-                    note = "Enable \"Origin Isle keep-alive\" under Accessibility. No status-bar icon; it reads nothing.",
+-                ) { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
++                    IsleIcons.Grid, IsleColors.TileTeal, "Skip while DSH Go is open",
++                    ok = usageOk,
++                    status = if (usageOk) "On — nothing cast while you are in DSH Go" else "Off — cast anyway",
++                    note = "Needs Usage access. Avoids a second status display next to DSH Go's own floating bar.",
++                ) { openUsageAccessSettings(context) }
+                 GroupDivider()
+                 PermissionRow(
+                     IsleIcons.Power, IsleColors.TileAmber, "Autostart + Associated startup",
+diff --git a/app/src/main/java/com/originisle/android/ui/StatusHelpers.kt b/app/src/main/java/com/originisle/android/ui/StatusHelpers.kt
+index 004dd0e..af3d66f 100644
+--- a/app/src/main/java/com/originisle/android/ui/StatusHelpers.kt
++++ b/app/src/main/java/com/originisle/android/ui/StatusHelpers.kt
+@@ -15,7 +15,6 @@ import androidx.compose.ui.platform.LocalContext
+ import androidx.core.app.NotificationManagerCompat
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleEventObserver
+-import com.originisle.android.service.KeepAliveAccessibilityService
+ 
+ /** Shared permission/status checks used by both [OnboardingScreen] and [PermissionsSheet]. */
+ 
+@@ -42,14 +41,6 @@ fun rememberResumeTick(): MutableIntState {
+ fun isListenerEnabled(context: Context): Boolean =
+     NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+ 
+-fun isAccessibilityEnabled(context: Context): Boolean {
+-    val flat = Settings.Secure.getString(
+-        context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+-    ).orEmpty()
+-    val target = android.content.ComponentName(context, KeepAliveAccessibilityService::class.java)
+-    return flat.split(':').any { android.content.ComponentName.unflattenFromString(it) == target }
+-}
+-
+ fun isBatteryUnrestricted(context: Context): Boolean {
+     val pm = context.getSystemService(PowerManager::class.java)
+     return pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 15def12..e1d3cfa 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Origin Isle</string>
++    <string name="app_name">岛桥</string>
+     <string name="share_to_island">Show on island</string>
+     <string name="channel_name">OriginIsland</string>
+     <string name="channel_desc">Channel for OriginIsland live updates</string>
