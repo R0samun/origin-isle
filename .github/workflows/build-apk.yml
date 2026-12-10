@@ -1,0 +1,44 @@
+name: Island bridge APK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upstream and patch
+        run: |
+          curl -sSL -o u.zip https://github.com/fvhde/origin-isle/archive/refs/tags/v3.1.0.zip
+          unzip -q u.zip
+          mv origin-isle-3.1.0 src
+          cd src
+          git init -q
+          git add -A
+          git -c user.name=ci -c user.email=ci@local commit -qm base
+          git apply ../dsh-bridge.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: SDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "platform-tools"
+      - uses: actions/cache@v4
+        with:
+          path: ~/signing
+          key: island-signing-v1
+      - name: Signing key
+        run: |
+          mkdir -p ~/signing
+          [ -f ~/signing/release.jks ] || keytool -genkeypair -keystore ~/signing/release.jks -alias island -keyalg RSA -keysize 2048 -validity 10000 -storepass islandpass -keypass islandpass -dname "CN=Island,O=Personal,C=CN"
+          printf 'storeFile=%s/signing/release.jks\nstorePassword=islandpass\nkeyAlias=island\nkeyPassword=islandpass\n' "$HOME" > src/keystore.properties
+      - name: Build
+        run: cd src && ./gradlew --no-daemon assembleRelease
+      - run: cp src/app/build/outputs/apk/release/app-release.apk island-bridge.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: island-bridge.apk
